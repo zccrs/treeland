@@ -1067,6 +1067,14 @@ struct Renderer::DamageTree
     WSGDamageTracker tracker;
     QHash<QSGNode *, Node *> *nodes = nullptr;
 
+    struct AggregatedSubtree
+    {
+        Node *shadowRoot = nullptr;
+        WSGDamageGeometryNode *proxy = nullptr;
+    };
+
+    QHash<QSGNode *, AggregatedSubtree> aggregatedSubtrees;
+    QHash<WSGDamageGeometryNode *, QSGNode *> aggregateOwners;
     // QSG nodes whose raster extent cannot be derived (untyped geometry
     // without a Float2 position attribute, points with shader-driven size,
     // unbounded render nodes with an empty rect()). The damage graph stores
@@ -1273,7 +1281,7 @@ struct Renderer::DamageTree
     {
         if (!n || !n->data)
             return;
-        WSGDamageNode *damage = n->damage;
+        WSGDamageNode *damage = n->aggregateDamage ? n->aggregateDamage : n->damage;
         if (n->type() == QSGNode::GeometryNodeType)
             n->element()->damage = damage;
         else if (n->type() == QSGNode::RenderNodeType)
@@ -1293,6 +1301,74 @@ struct Renderer::DamageTree
         }
         for (WSGDamageNode *c = g->firstChild(); c; c = c->nextSibling())
             clearDamagePointers(c);
+    }
+
+    static void markAggregateDirty(WSGDamageGeometryNode *proxy)
+    {
+        if (!proxy)
+            return;
+        const QRectF bounds = proxy->boundingRect();
+        if (!bounds.isEmpty())
+            proxy->markContentDirty(contentLocalFull(bounds));
+    }
+
+    static bool subtreeContainsBackdrop(const QSGNode *node)
+    {
+        if (!node)
+            return false;
+        if (dynamic_cast<const WRenderBufferNode *>(node))
+            return true;
+        for (const QSGNode *child = node->firstChild(); child; child = child->nextSibling()) {
+            if (subtreeContainsBackdrop(child))
+                return true;
+        }
+        return false;
+    }
+
+    static bool subtreeHasAggregate(const Node *node)
+    {
+        if (!node)
+            return false;
+        if (node->aggregateDamage)
+            return true;
+        for (const Node *child = node->firstChild(); child; child = child->sibling()) {
+            if (subtreeHasAggregate(child))
+                return true;
+        }
+        return false;
+    }
+
+    static void bindAggregateRecursive(Node *node,
+                                       WSGDamageGeometryNode *proxy,
+                                       const Node *structuralRoot)
+    {
+        if (!node)
+            return;
+        node->aggregateDamage = proxy;
+        if (node != structuralRoot)
+            node->damage = nullptr;
+        bindElementDamage(node);
+        for (Node *child = node->firstChild(); child; child = child->sibling())
+            bindAggregateRecursive(child, proxy, structuralRoot);
+    }
+
+    static void clearAggregateRecursive(Node *node)
+    {
+        if (!node)
+            return;
+        node->aggregateDamage = nullptr;
+        bindElementDamage(node);
+        for (Node *child = node->firstChild(); child; child = child->sibling())
+            clearAggregateRecursive(child);
+    }
+
+    static void deleteDamageChildren(WSGDamageNode *node)
+    {
+        while (node && node->firstChild()) {
+            WSGDamageNode *child = node->firstChild();
+            node->removeChild(child);
+            delete child;
+        }
     }
 
     static qreal internalRectangleRadius(const QSGBasicInternalRectangleNode &n)
@@ -1414,6 +1490,11 @@ struct Renderer::DamageTree
     }
     void resyncOpaqueDescendants(QSGNode *sg, qreal inherited)
     {
+        Node *shadow = nodes ? nodes->value(sg) : nullptr;
+        if (shadow && shadow->aggregateDamage) {
+            markAggregateDirty(shadow->aggregateDamage);
+            return;
+        }
         qreal local = inherited;
         if (sg->type() == QSGNode::OpacityNodeType)
             local *= static_cast<QSGOpacityNode*>(sg)->opacity();
@@ -1454,7 +1535,8 @@ struct Renderer::DamageTree
     {
         if (hasUnknownBounds(sg))
             return false;
-        return isCulled(damageOf(sg));
+        Node *shadow = nodes ? nodes->value(const_cast<QSGNode*>(sg)) : nullptr;
+        return isCulled(shadow && shadow->aggregateDamage ? shadow->aggregateDamage : damageOf(sg));
     }
 
     WSGDamageNode *createFor(QSGNode *sg)
@@ -1600,10 +1682,114 @@ struct Renderer::DamageTree
         }
     }
 
+    void syncAggregatedRoot(Node *snode, QSGNode::DirtyState state)
+    {
+        QSGNode *sg = snode->sgNode;
+        WSGDamageNode *damage = snode->damage;
+        if ((state & QSGNode::DirtyMatrix) && damage->toTransform()) {
+            const QMatrix4x4 next = static_cast<QSGTransformNode*>(sg)->matrix();
+            if (damage->toTransform()->matrix() != next)
+                damage->toTransform()->setMatrix(next);
+        }
+        if ((state & QSGNode::DirtyGeometry) && damage->toClip())
+            syncClipFromQsg(sg, damage->toClip());
+        if ((state & QSGNode::DirtyOpacity) && sg->type() == QSGNode::OpacityNodeType)
+            damage->setVisible(static_cast<QSGOpacityNode*>(sg)->opacity() > 0);
+        markAggregateDirty(snode->aggregateDamage);
+    }
+
+    void rebuildExactDescendants(Node *parent)
+    {
+        for (Node *child = parent->firstChild(); child; child = child->sibling()) {
+            child->damage = createFor(child->sgNode);
+            bindElementDamage(child);
+            attachMatchingParent(child);
+            rebuildExactDescendants(child);
+        }
+    }
+
+    bool destroySubtreeAggregation(QSGNode *subtreeRoot, bool rebuild)
+    {
+        auto it = aggregatedSubtrees.find(subtreeRoot);
+        if (it == aggregatedSubtrees.end())
+            return false;
+
+        const AggregatedSubtree aggregate = it.value();
+        WSGDamageNode *structuralRoot = aggregate.shadowRoot->damage;
+        clearAggregateRecursive(aggregate.shadowRoot);
+        aggregateOwners.remove(aggregate.proxy);
+        aggregatedSubtrees.erase(it);
+
+        if (aggregate.proxy->parent())
+            aggregate.proxy->parent()->removeChild(aggregate.proxy);
+        delete aggregate.proxy;
+
+        if (!rebuild)
+            return true;
+
+        if (structuralRoot->toGeometry())
+            syncGeometryContent(subtreeRoot, structuralRoot);
+        bindElementDamage(aggregate.shadowRoot);
+        rebuildExactDescendants(aggregate.shadowRoot);
+        return true;
+    }
+
+    bool setSubtreeAggregation(QSGNode *subtreeRoot, bool enabled, const QRectF &localBounds)
+    {
+        if (!enabled)
+            return destroySubtreeAggregation(subtreeRoot, true);
+        if (!subtreeRoot || !nodes)
+            return false;
+
+        const QRectF bounds = localBounds.width() > 0 && localBounds.height() > 0
+            ? localBounds.normalized()
+            : QRectF();
+        if (bounds.isEmpty())
+            return false;
+
+        auto existing = aggregatedSubtrees.find(subtreeRoot);
+        if (existing != aggregatedSubtrees.end()) {
+            existing->proxy->setBoundingRect(bounds);
+            markAggregateDirty(existing->proxy);
+            return true;
+        }
+
+        Node *shadow = nodes->value(subtreeRoot);
+        if (!shadow || !shadow->damage || subtreeHasAggregate(shadow)
+            || subtreeContainsBackdrop(subtreeRoot)) {
+            return false;
+        }
+
+        auto *proxy = new WSGDamageGeometryNode;
+        proxy->setName(QStringLiteral("subtree-aggregate"));
+        proxy->setBoundingRect(bounds);
+
+        bindAggregateRecursive(shadow, proxy, shadow);
+        deleteDamageChildren(shadow->damage);
+        if (shadow->damage->toGeometry())
+            shadow->damage->setHasContent(false);
+        shadow->damage->appendChild(proxy);
+
+        aggregatedSubtrees.insert(subtreeRoot, { shadow, proxy });
+        aggregateOwners.insert(proxy, subtreeRoot);
+        return true;
+    }
+
     void nodeWasAdded(Node *snode)
     {
         if (!snode || !snode->sgNode || snode->damage || !isInTrackedTree(snode->sgNode))
             return;
+
+        if (Node *parent = snode->parent(); parent && parent->aggregateDamage) {
+            WSGDamageGeometryNode *proxy = parent->aggregateDamage;
+            if (dynamic_cast<WRenderBufferNode*>(snode->sgNode)) {
+                destroySubtreeAggregation(aggregateOwners.value(proxy), true);
+                return;
+            }
+            bindAggregateRecursive(snode, proxy, nullptr);
+            markAggregateDirty(proxy);
+            return;
+        }
 
         QSGNode *node = snode->sgNode;
         WSGDamageNode *g = createFor(node);
@@ -1626,6 +1812,15 @@ struct Renderer::DamageTree
         if (!snode)
             return;
         unknownBounds.remove(snode->sgNode);
+
+        if (aggregatedSubtrees.contains(snode->sgNode)) {
+            destroySubtreeAggregation(snode->sgNode, false);
+        } else if (snode->aggregateDamage) {
+            WSGDamageGeometryNode *proxy = snode->aggregateDamage;
+            markAggregateDirty(proxy);
+            clearAggregateRecursive(snode);
+            return;
+        }
 
         WSGDamageNode *g = snode->damage;
         if (!g)
@@ -1669,6 +1864,7 @@ struct Renderer::DamageTree
             return;
         for (Node *node : std::as_const(*nodes)) {
             node->damage = nullptr;
+            node->aggregateDamage = nullptr;
             bindElementDamage(node);
         }
         nodes = nullptr;
@@ -1678,6 +1874,13 @@ struct Renderer::DamageTree
     {
         if (!snode || !snode->sgNode || !isInTrackedTree(snode->sgNode))
             return;
+        if (snode->aggregateDamage) {
+            if (aggregatedSubtrees.contains(snode->sgNode))
+                syncAggregatedRoot(snode, state);
+            else
+                markAggregateDirty(snode->aggregateDamage);
+            return;
+        }
         if (snode->damage)
             syncNode(snode->sgNode, snode->damage, state);
     }
@@ -1688,6 +1891,11 @@ struct Renderer::DamageTree
             return;
         if (hasUnknownBounds(node)) {
             markFull();
+            return;
+        }
+        Node *shadow = nodes ? nodes->value(node) : nullptr;
+        if (shadow && shadow->aggregateDamage) {
+            markAggregateDirty(shadow->aggregateDamage);
             return;
         }
         WSGDamageNode *g = damageOf(node);
@@ -2198,7 +2406,7 @@ void Renderer::nodeWasAdded(QSGNode *node, Node *shadowParent)
     if (node->type() == QSGNode::GeometryNodeType) {
         snode->data = m_elementAllocator.allocate();
         snode->element()->setNode(static_cast<QSGGeometryNode*>(node));
-        snode->element()->damage = snode->damage;
+        snode->element()->damage = snode->aggregateDamage ? snode->aggregateDamage : snode->damage;
 
     } else if (node->type() == QSGNode::ClipNodeType) {
         snode->data = new ClipBatchRootInfo;
@@ -2208,7 +2416,7 @@ void Renderer::nodeWasAdded(QSGNode *node, Node *shadowParent)
         QSGRenderNode *rn = static_cast<QSGRenderNode *>(node);
         RenderNodeElement *e = new RenderNodeElement(rn);
         snode->data = e;
-        e->damage = snode->damage;
+        e->damage = snode->aggregateDamage ? snode->aggregateDamage : snode->damage;
         Q_ASSERT(!m_renderNodeElements.contains(rn));
         m_renderNodeElements.insert(e->renderNode, e);
         if (!rn->flags().testFlag(QSGRenderNode::DepthAwareRendering))
@@ -2355,6 +2563,15 @@ void Renderer::setDamage(const WDamageRegion &flush,
         m_damageTree->setDamage(flush, render, targetRect);
 }
 
+bool Renderer::setDamageSubtreeAggregation(QSGNode *subtreeRoot,
+                                           bool enabled,
+                                           const QRectF &localBounds)
+{
+    if (!m_damageTree
+        || !m_damageTree->setSubtreeAggregation(subtreeRoot, enabled, localBounds))
+        return false;
+    return true;
+}
 
 void Renderer::setDamageScissorTarget(QRhiRenderTarget *rt)
 {

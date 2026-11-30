@@ -339,6 +339,7 @@ private Q_SLOTS:
     void trackingDisabled_reportsFull();
     void viewportBufferDamage_onIdleTree();
     void rectangleColorChange_damagesOnlyTarget();
+    void subtreeAggregation_damagesWholeBounds();
 };
 
 void WSGDamageSceneTest::initTestCase()
@@ -632,9 +633,48 @@ void WSGDamageSceneTest::rectangleColorChange_damagesOnlyTarget()
     expectCovers(snap, sceneRect(target), "color change");
     expectAvoids(snap, sceneRect(named("sentinel")), "color sentinel");
     expectAvoids(snap, sceneRect(named("btnA")), "color button");
-    }
+}
 
-    QStringList damageSceneTestFunctionNames()
+void WSGDamageSceneTest::subtreeAggregation_damagesWholeBounds()
+{
+    auto *field = named("field");
+    auto *cursor = named("cursor");
+    auto *batch = renderer();
+    QVERIFY(field);
+    QVERIFY(cursor);
+    QVERIFY(batch);
+
+    QSGNode *subtreeRoot = QQuickItemPrivate::get(field)->itemNode();
+    QVERIFY(subtreeRoot);
+    QVERIFY(batch->setDamageSubtreeAggregation(subtreeRoot, true, field->boundingRect()));
+    bool aggregationEnabled = true;
+    const QScopeGuard restore([batch, subtreeRoot, &aggregationEnabled] {
+        if (aggregationEnabled)
+            batch->setDamageSubtreeAggregation(subtreeRoot, false);
+    });
+    take();
+
+    cursor->setOpacity(0);
+    const Snapshot aggregated = take();
+    const QRect fieldRect = sceneRect(field);
+    expectCovers(aggregated, fieldRect, "aggregate descendant content");
+    expectAvoids(aggregated, sceneRect(named("sentinel")), "aggregate sentinel");
+    expectAvoids(aggregated, sceneRect(named("btnA")), "aggregate button");
+    expectBoundedBy(aggregated, fieldRect, "aggregate bounds");
+
+    QVERIFY(batch->setDamageSubtreeAggregation(subtreeRoot, false));
+    aggregationEnabled = false;
+    take();
+
+    cursor->setOpacity(1);
+    const Snapshot exact = take();
+    expectCovers(exact, sceneRect(cursor), "restored exact descendant");
+    expectAvoids(exact, sceneRect(named("btnA")), "restored exact button");
+    expectBoundedBy(exact, sceneRect(cursor), "restored exact bounds");
+}
+
+
+QStringList damageSceneTestFunctionNames()
 {
     QStringList names;
     const QMetaObject *meta = &WSGDamageSceneTest::staticMetaObject;

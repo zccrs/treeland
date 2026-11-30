@@ -500,6 +500,7 @@ struct Node
     QSGNode *sgNode;
     void *data;
     WSGDamageNode *damage;
+    WSGDamageGeometryNode *aggregateDamage;
     LocalRectFn localRectFn;
 
     Node *m_parent;
@@ -809,6 +810,14 @@ public:
     // renders reuse this Renderer with a different RT; they must not inherit
     // the output's scene-space scissors.
     void setDamageScissorTarget(QRhiRenderTarget *rt);
+
+    // Replaces subtreeRoot's detailed damage graph with one conservative
+    // geometry proxy. localBounds is in subtreeRoot coordinates and must cover
+    // every pixel the subtree can render. Backdrop subtrees are rejected; a
+    // backdrop added later automatically restores exact damage tracking.
+    bool setDamageSubtreeAggregation(QSGNode *subtreeRoot,
+                                     bool enabled,
+                                     const QRectF &localBounds = { });
 
     enum class DamageMode
     {
